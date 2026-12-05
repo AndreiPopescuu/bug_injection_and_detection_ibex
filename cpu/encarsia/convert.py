@@ -65,13 +65,33 @@ TOP_MODULE_PAT = re.compile(
 )
 
 
+UNUSED_WRAPPER_PAT = re.compile(r"^module cellift_ibex_top\(.*?^endmodule\n", re.M | re.S)
+
+
+def strip_unused_wrapper(text: str) -> str:
+    """Drop `cellift_ibex_top`: it instantiates the core under its original
+    paramod name (which rename_top removes) and is never used by our TB.
+    Newer Verilator ignores it; Verilator 5.028 fails to elaborate it."""
+    return UNUSED_WRAPPER_PAT.sub("", text, count=1)
+
+
 def rename_top(verilog_path: Path, new_top: str) -> None:
     """Rename the top paramod module to `new_top` for clean instantiation."""
     text = verilog_path.read_text()
     text, n = TOP_MODULE_PAT.subn(f"module {new_top}", text, count=1)
     if n != 1:
         raise RuntimeError(f"could not find top paramod in {verilog_path}")
-    verilog_path.write_text(text)
+    verilog_path.write_text(strip_unused_wrapper(text))
+
+
+def fix_existing() -> None:
+    """Apply strip_unused_wrapper to already-converted files (no yosys)."""
+    for v in sorted(OUT_DIR.glob("*.v")):
+        t = v.read_text()
+        t2 = strip_unused_wrapper(t)
+        print(f"{v.name}: {'stripped cellift_ibex_top' if t2 != t else 'unchanged'}")
+        if t2 != t:
+            v.write_text(t2)
 
 
 def convert_all() -> dict:
@@ -177,4 +197,8 @@ def convert_all() -> dict:
 
 
 if __name__ == "__main__":
-    convert_all()
+    import sys
+    if "--fix-existing" in sys.argv:
+        fix_existing()
+    else:
+        convert_all()

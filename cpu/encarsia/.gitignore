@@ -3,3 +3,10 @@ sim_build_*/
 results_*.xml
 *.log
 smoke_*_trace.json
+# harness_v2 / budget campaign outputs (large or machine-specific)
+work_v2/
+traces_v2/
+results_v2/
+results_budget/
+ppo_enc2_*_ckpts/
+ppo_enc2_*.zip

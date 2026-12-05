@@ -8,7 +8,7 @@
 
 TOPLEVEL_LANG := verilog
 TOPLEVEL      := encarsia_tb
-MODULE        := test_encarsia
+MODULE        ?= test_encarsia
 SIM           := verilator
 EXTRA_ARGS    += --trace -Wno-fatal
 # Code coverage: line + toggle. Produces coverage.dat under SIM_BUILD dir

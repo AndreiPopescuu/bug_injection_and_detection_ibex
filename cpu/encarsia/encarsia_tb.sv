@@ -32,8 +32,19 @@ module encarsia_tb #(
   output logic [31:0] data_wdata_o,
   input  logic [31:0] data_rdata_i,
 
+  // Bus errors, interrupts, debug (driven by harness_v2; 0 when undriven)
+  input  logic        instr_err_i,
+  input  logic        data_err_i,
+  input  logic        irq_software_i,
+  input  logic        irq_timer_i,
+  input  logic        irq_external_i,
+  input  logic [14:0] irq_fast_i,
+  input  logic        irq_nm_i,
+  input  logic        debug_req_i,
+
   // Instrumentation / observation
-  output logic        core_busy_o
+  output logic        core_busy_o,
+  output logic        irq_pending_o
 );
 
   // ---------- RF wiring (external in cellift) ----------
@@ -44,7 +55,6 @@ module encarsia_tb #(
   logic [31:0]                       crash_dump;
   logic                              alert_minor, alert_major;
   logic                              dummy_instr_id;
-  logic                              irq_pending;
 
   // Icache interface (tied off — ICache=0). Port widths from synthesized
   // netlist: ic_tag_rdata_i is a single 44-bit wire, ic_data_rdata_i is 128-bit.
@@ -69,7 +79,7 @@ module encarsia_tb #(
     .instr_rvalid_i (instr_rvalid_i),
     .instr_addr_o   (instr_addr_o),
     .instr_rdata_i  (instr_rdata_i),
-    .instr_err_i    (1'b0),
+    .instr_err_i    (instr_err_i),
 
     .data_req_o     (data_req_o),
     .data_gnt_i     (data_gnt_i),
@@ -79,7 +89,7 @@ module encarsia_tb #(
     .data_addr_o    (data_addr_o),
     .data_wdata_o   (data_wdata_o),
     .data_rdata_i   (data_rdata_i),
-    .data_err_i     (1'b0),
+    .data_err_i     (data_err_i),
 
     .dummy_instr_id_o (dummy_instr_id),
 
@@ -102,14 +112,14 @@ module encarsia_tb #(
     .ic_data_wdata_o(ic_data_wdata),
     .ic_data_rdata_i(ic_data_rdata),
 
-    .irq_software_i (1'b0),
-    .irq_timer_i    (1'b0),
-    .irq_external_i (1'b0),
-    .irq_fast_i     (15'b0),
-    .irq_nm_i       (1'b0),
-    .irq_pending_o  (irq_pending),
+    .irq_software_i (irq_software_i),
+    .irq_timer_i    (irq_timer_i),
+    .irq_external_i (irq_external_i),
+    .irq_fast_i     (irq_fast_i),
+    .irq_nm_i       (irq_nm_i),
+    .irq_pending_o  (irq_pending_o),
 
-    .debug_req_i    (1'b0),
+    .debug_req_i    (debug_req_i),
 
     .crash_dump_o   (crash_dump),
 
@@ -119,10 +129,26 @@ module encarsia_tb #(
     .core_busy_o    (core_busy_o)
   );
 
-  // ---------- Simple external register file ----------
-  // Writes are clocked; reads are combinational (matches ibex_register_file_ff
-  // default behavior from the user's point of view). ECC width == data width
-  // when RegFileECC=0 (default).
+`ifndef BEHAVIORAL_RF
+  // ---------- Register file from the Encarsia netlist itself ----------
+  // ibex_top normally instantiates this module; the Encarsia "driver" top is
+  // the core, so we instantiate the netlist's own RF here. This makes RF bugs
+  // (e.g. driver_743, mutated cellift_ibex_register_file_ff) observable.
+  \$paramod$16bd66fd1d1dbd7c4dd1efdb08bf1560b5c5007a\cellift_ibex_register_file_ff  u_rf (
+    .clk_i            (clk_i),
+    .rst_ni           (rst_ni),
+    .test_en_i        (1'b0),
+    .dummy_instr_id_i (dummy_instr_id),
+    .raddr_a_i        (rf_raddr_a),
+    .rdata_a_o        (rf_rdata_a_ecc),
+    .raddr_b_i        (rf_raddr_b),
+    .rdata_b_o        (rf_rdata_b_ecc),
+    .waddr_a_i        (rf_waddr_wb),
+    .wdata_a_i        (rf_wdata_wb_ecc),
+    .we_a_i           (rf_we_wb)
+  );
+`else
+  // ---------- Simple behavioural register file (legacy) ----------
   logic [31:0] rf_mem [0:31];
   integer i;
 
@@ -136,6 +162,7 @@ module encarsia_tb #(
 
   assign rf_rdata_a_ecc = (rf_raddr_a == 5'd0) ? 32'h0 : rf_mem[rf_raddr_a];
   assign rf_rdata_b_ecc = (rf_raddr_b == 5'd0) ? 32'h0 : rf_mem[rf_raddr_b];
+`endif
 
   // ---------- Icache tie-off ----------
   assign ic_tag_rdata  = 44'h0;
