@@ -96,8 +96,9 @@ class Runner:
         prog.write_text(json.dumps({"actions": [list(map(int, a)) for a in actions]}))
         env = dict(self.env, PROGRAM_JSON=str(prog), TRACE_OUT=str(tr), **(extra_env or {}))
         try:
-            subprocess.run([str(self.vtop)], cwd=self.wd, env=env, timeout=timeout,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            with open(self.wd / "sim.log", "w") as log:   # kept for debugging failed runs
+                subprocess.run([str(self.vtop)], cwd=self.wd, env=env, timeout=timeout,
+                               stdout=log, stderr=subprocess.STDOUT)
         except subprocess.TimeoutExpired:
             return "timeout", None, None
         if not tr.exists():

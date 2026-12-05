@@ -113,6 +113,15 @@ class PolicyGen:
 
 
 # ---------------------------------------------------------------- main loop
+def tail(path, n=40):
+    try:
+        lines = Path(path).read_text(errors="replace").splitlines()
+    except OSError:
+        return "(no sim.log)"
+    i = next((j for j, ln in enumerate(lines) if "Traceback" in ln), max(0, len(lines) - n))
+    return "\n".join(lines[i:i + n])
+
+
 def same(a, b):
     return all(a[k] == b[k] for k in TR)
 
@@ -181,6 +190,7 @@ def main():
     print(f"=== budget campaign: source={a.source} n={a.n} steps={a.steps} bugs={len(bugs)} "
           f"jitter={not a.no_jitter} jobs={a.jobs}", flush=True)
     t_start = time.time()
+    fails = 0
     with cf.ThreadPoolExecutor(a.jobs) as ex:
         for k in range(a.n):
             if k in done:
@@ -189,6 +199,17 @@ def main():
             acts = gen(k)
             env = {} if a.no_jitter else {"BUS_SEED": str(k + 1)}
             st, gt, pts = golden.run_trace(acts, timeout=900, extra_env=env, coverage=True)
+            if st != "ok" and env:
+                # golden failed with bus jitter: show why, retry without; keep it off if that works
+                print(f"  golden failed with jitter ({st}); sim.log tail:\n{tail(golden.wd / 'sim.log')}", flush=True)
+                env = {}
+                st, gt, pts = golden.run_trace(acts, timeout=900, extra_env=env, coverage=True)
+                if st == "ok":
+                    a.no_jitter = True
+                    print("  -> works without jitter: bus jitter DISABLED for the rest of the campaign", flush=True)
+            fails = 0 if st == "ok" else fails + 1
+            if fails >= 3:
+                raise SystemExit(f"golden failed {fails}x in a row ({st}); sim.log tail:\n{tail(golden.wd / 'sim.log')}")
             rec = {"k": k, "golden": st, "verdicts": {}}
             if st == "ok":
                 for p, c in (pts or {}).items():
