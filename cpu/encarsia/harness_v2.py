@@ -192,9 +192,16 @@ EPILOGUE_CSRS = [MSTATUS, MIE, MEPC, MCAUSE, MTVAL, MSCRATCH, MIP, MINSTRET, TDA
                  CPUCTRL, MCOUNTINHIBIT, MHPMCOUNTER3]
 
 
-def build_epilogue():
+def isa_mode() -> bool:
+    """ISA_MODE=1: ISS-equivalent run (no async events, no bus jitter, no timing
+    watchdog, address-only memory aliasing, no timing CSRs in the signature)."""
+    return os.environ.get("ISA_MODE", "") == "1"
+
+
+def build_epilogue(isa: bool = False):
     e = [sw(r, 4 * r, 0) for r in range(1, 32)]
-    for k, csr in enumerate(EPILOGUE_CSRS):
+    csrs = [c for c in EPILOGUE_CSRS if not (isa and c in C.TIMING_CSRS)]
+    for k, csr in enumerate(csrs):
         e += [csrrs(1, csr, 0), sw(1, 0x100 + 4 * k, 0)]
     e.append(jal(0, 0))                    # j .   (end marker)
     return e
@@ -206,7 +213,8 @@ class Image:
 
     WILD_WINDOW = 0x1000
 
-    def __init__(self, agent_words: list[int], bounds: list[int] | None = None):
+    def __init__(self, agent_words: list[int], bounds: list[int] | None = None, isa: bool | None = None):
+        self.isa = isa_mode() if isa is None else isa
         # prologue length depends only on constants -> compute with a guess, then fix
         guess = BOOT + 4 * 80
         pro = build_prologue(guess)
@@ -219,7 +227,7 @@ class Image:
         for k, w in enumerate(agent_words):
             self.mem[self.agent_base + 4 * k] = w
         self.end_base = self.agent_base + 4 * len(agent_words)
-        epi = build_epilogue()
+        epi = build_epilogue(self.isa)
         for k, w in enumerate(epi):
             self.mem[self.end_base + 4 * k] = w
         self.end_loop = self.end_base + 4 * (len(epi) - 1)
@@ -245,6 +253,15 @@ class Image:
             self.progress = a
 
     def _wild_map(self, a: int, update: bool):
+        if self.isa:
+            # memory is a pure function of the address (mirrored agent program), so an
+            # ISS could model it; no dependence on how far the prefetcher has run
+            span = (self.end_base - self.agent_base) // 4
+            if span == 0:
+                return self.end_loop
+            if update:
+                self.relocations += 1
+            return self.agent_base + 4 * ((a >> 2) % span)
         if self.wild_off is not None and self.wmin - self.WILD_WINDOW <= a <= self.wmax + self.WILD_WINDOW:
             m = a + self.wild_off
         elif update:
@@ -302,8 +319,10 @@ class Image:
 def image_from_actions(actions) -> Image:
     # agent base only depends on the prologue length, which is constant
     probe = Image([])
-    hws, _ = C.emit(actions, probe.agent_base)
-    bounds, _ = C.boundaries(actions, probe.agent_base)
+    if probe.isa:
+        actions = C.isa_filter(actions)
+    hws, _ = C.emit(actions, probe.agent_base, probe.isa)
+    bounds, _ = C.boundaries(actions, probe.agent_base, probe.isa)
     return Image(C.halfwords_to_words(hws), bounds)
 
 
@@ -399,7 +418,7 @@ class ObiAgent:
         if ERR_LO <= wa < ERR_HI:
             return 0, True
         if MMIO_LO <= wa < MMIO_HI:
-            if we:
+            if we and self.stim is not None:
                 off = wa - MMIO_LO
                 if off == C.MMIO_CLEAR:
                     self.stim.clear_all()
@@ -453,13 +472,16 @@ class ObiAgent:
 async def run_image(dut, image: Image, max_cycles: int, wfi_wake: int = 16, end_hits: int = 16,
                     watchdog: int = 1000):
     """Reset, run until the epilogue loop is reached (or max_cycles). Returns stats dict."""
-    seed = os.environ.get("BUS_SEED", "")
+    isa = image.isa
+    seed = "" if isa else os.environ.get("BUS_SEED", "")
     rng_i = random.Random(int(seed) * 2 + 1) if seed not in ("", "off") else None
     rng_d = random.Random(int(seed) * 2 + 2) if seed not in ("", "off") else None
     stim = Stimulus(dut)
     dmem: dict[int, int] = {}
-    imem = ObiAgent(dut, "instr", image, None, stim, rng_i)
-    dbus = ObiAgent(dut, "data", image, dmem, stim, rng_d)
+    imem = ObiAgent(dut, "instr", image, None, None if isa else stim, rng_i)
+    dbus = ObiAgent(dut, "data", image, dmem, None if isa else stim, rng_d)
+    if isa:                       # no timing-triggered events in ISA mode
+        wfi_wake = watchdog = 1 << 62
 
     for s in ("instr_gnt_i", "instr_rvalid_i", "instr_err_i", "data_gnt_i", "data_rvalid_i", "data_err_i"):
         getattr(dut, s).value = 0
@@ -514,6 +536,7 @@ async def run_image(dut, image: Image, max_cycles: int, wfi_wake: int = 16, end_
         "progress_pct": round(100.0 * (image.progress - image.agent_base) /
                               max(4, image.end_base - image.agent_base), 1),
         "stim_events": len(stim.events),
+        "isa_mode": isa,
         "instr_trace": imem.trace,
         "data_trace": dbus.trace,
         "dmem_signature": {f"{a:08x}": v for a, v in sorted(dmem.items()) if a < 0x200},

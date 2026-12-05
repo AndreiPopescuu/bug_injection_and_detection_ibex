@@ -139,6 +139,25 @@ def classify(gt, bst, bt):
     return "TIMING" if same_arch(gt, bt) else "KILLED"
 
 
+def classify_isa(gt, bst, bt):
+    """ISA-level oracle: only the architectural data stream (address/we/be/wdata of
+    every load/store, incl. the final register+CSR dump) is compared, no cycles, no
+    instruction fetches. If golden did not finish, only the common prefix counts."""
+    g_end = bool(gt.get("end_reached"))
+    if bst != "ok":
+        return "HANG" if g_end else "SURVIVE"
+    gd = [e[1:] for e in gt["data_trace"]]
+    bd = [e[1:] for e in bt["data_trace"]]
+    n = min(len(gd), len(bd))
+    if gd[:n] != bd[:n]:
+        return "KILLED"
+    if not g_end:
+        return "SURVIVE"                 # inconclusive past the common prefix
+    if not bt.get("end_reached"):
+        return "HANG"
+    return "SURVIVE" if len(gd) == len(bd) else "KILLED"
+
+
 DETECT = ("KILLED", "HANG")
 
 
@@ -152,6 +171,9 @@ def main():
     ap.add_argument("--jobs", type=int, default=4, help="parallel bug simulations")
     ap.add_argument("--build-jobs", type=int, default=2)
     ap.add_argument("--no-jitter", action="store_true", help="disable per-stimulus bus timing jitter")
+    ap.add_argument("--isa", action="store_true",
+                    help="ISA-level oracle (ISS-comparable): ISA_MODE=1 harness, data stream only")
+    ap.add_argument("--control", action="store_true", help="also run a golden copy as a pseudo-bug (must SURVIVE)")
     ap.add_argument("--bugs", default="", help="comma list of bug ids to restrict to (e.g. 254,293)")
     a = ap.parse_args()
     if a.source == "policy" and not a.policy:
@@ -169,6 +191,10 @@ def main():
     if not built.get("golden"):
         raise SystemExit("golden build failed")
     bugs = [v[0] for v in vs if v[0] != "golden" and built.get(v[0])]
+    if a.isa:
+        a.no_jitter = True
+    base_env = {"ISA_MODE": "1"} if a.isa else {}
+    judge = classify_isa if a.isa else classify
 
     a.out.mkdir(parents=True, exist_ok=True)
     log_path, sum_path = a.out / "log.jsonl", a.out / "summary.json"
@@ -187,8 +213,12 @@ def main():
     gen = RandomGen(a.steps) if a.source == "random" else PolicyGen(a.policy, a.steps)
     golden = Runner(vtop_of("golden"), a.out / "wd" / "golden")
     pool = {b: Runner(vtop_of(b), a.out / "wd" / b) for b in bugs}
+    if a.control:
+        pool["golden_copy"] = Runner(vtop_of("golden"), a.out / "wd" / "golden_copy")
+        bugs = bugs + ["golden_copy"]
     print(f"=== budget campaign: source={a.source} n={a.n} steps={a.steps} bugs={len(bugs)} "
-          f"jitter={not a.no_jitter} jobs={a.jobs}", flush=True)
+          f"jitter={not a.no_jitter} isa={a.isa} jobs={a.jobs}", flush=True)
+    g_end = 0
     t_start = time.time()
     fails = 0
     with cf.ThreadPoolExecutor(a.jobs) as ex:
@@ -197,12 +227,12 @@ def main():
                 continue
             t0 = time.time()
             acts = gen(k)
-            env = {} if a.no_jitter else {"BUS_SEED": str(k + 1)}
+            env = dict(base_env) if a.no_jitter else {**base_env, "BUS_SEED": str(k + 1)}
             st, gt, pts = golden.run_trace(acts, timeout=900, extra_env=env, coverage=True)
             if st != "ok" and env:
                 # golden failed with bus jitter: show why, retry without; keep it off if that works
                 print(f"  golden failed with jitter ({st}); sim.log tail:\n{tail(golden.wd / 'sim.log')}", flush=True)
-                env = {}
+                env = dict(base_env)
                 st, gt, pts = golden.run_trace(acts, timeout=900, extra_env=env, coverage=True)
                 if st == "ok":
                     a.no_jitter = True
@@ -215,13 +245,14 @@ def main():
                 for p, c in (pts or {}).items():
                     cum_pts[p] = max(cum_pts.get(p, 0), c)
                 g_time = time.time() - t0
-                tmo = max(60.0, 10 * g_time)
+                tmo = max(120.0, 30 * g_time) if a.isa else max(60.0, 10 * g_time)
+                g_end += bool(gt.get("end_reached"))
                 alive = [b for b in bugs if b not in first_kill]
                 futs = {ex.submit(pool[b].run_trace, acts, tmo, env): b for b in alive}
                 for f in cf.as_completed(futs):
                     b = futs[f]
                     bst, bt, _ = f.result()
-                    verdict = classify(gt, bst, bt)
+                    verdict = judge(gt, bst, bt)
                     rec["verdicts"][b] = verdict
                     if verdict in DETECT:
                         first_kill[b] = {"k": k, "verdict": verdict}
@@ -240,7 +271,8 @@ def main():
                           "cum_line": cs.get("line", {}).get("pct"), "cum_toggle": cs.get("toggle", {}).get("pct")})
             sum_path.write_text(json.dumps({
                 "source": a.source, "policy": str(a.policy) if a.policy else None, "n": a.n, "steps": a.steps,
-                "jitter": not a.no_jitter, "n_bugs": len(bugs), "detected": len(first_kill),
+                "jitter": not a.no_jitter, "isa": a.isa, "golden_end_rate": round(g_end / max(1, len(curve)), 3),
+                "n_bugs": len(bugs), "detected": len(first_kill),
                 "first_kill": first_kill, "timing_only_first": timing_only, "survivors": sorted(b for b in bugs if b not in first_kill),
                 "curve": curve}, indent=1))
             if len(first_kill) == len(bugs):
@@ -248,7 +280,7 @@ def main():
                 break
 
     print(f"\nDetected {len(first_kill)}/{len(bugs)}:")
-    for b in sorted(first_kill, key=lambda x: int(x.split("_")[1])):
+    for b in sorted(first_kill, key=lambda x: (not x.startswith("driver_"), int(x.split("_")[1]) if x.startswith("driver_") else 0)):
         print(f"  {b:<12} {first_kill[b]['verdict']:<7} at stimulus #{first_kill[b]['k'] + 1}")
     surv = [b for b in bugs if b not in first_kill]
     print(f"survivors: {' '.join(b.replace('driver_', '') for b in surv)}")

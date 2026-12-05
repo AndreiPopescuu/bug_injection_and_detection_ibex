@@ -267,10 +267,34 @@ def _nz(r, avoid=(0,)):
     return r
 
 
-def plan(action):
+def _isa_indirect(op, rd, rs1, rs2, b):
+    """ISA mode: indirect jumps get a computed forward target (k actions ahead), like
+    ISS-referenced fuzzers do, so programs cannot loop through wild addresses.
+      JALR   -> auipc r,hi ; addi r,r,lo ; jalr rd, off(r)      (off keeps odd values)
+      C.JR   -> auipc r,hi ; addi r,r,lo ; c.jr r   ; c.nop
+      C.JALR -> auipc r,hi ; addi r,r,lo ; c.jalr r ; c.nop     (ra -> the c.nop)"""
+    r = _nz(rs1)
+    off = _imm(JALR_OFF, b) if op == Op.JALR else 0
+    k = JAL_K[(rs2 if op == Op.JALR else b) & 7]
+
+    def enc(pc, t):
+        delta = (t - off) - pc
+        hi = ((delta + 0x800) >> 12) & 0xFFFFF
+        lo = delta - (((delta + 0x800) >> 12) << 12)
+        head = [u_type(hi, r, 0x17), i_type(lo, r, 0, r, 0x13)]
+        if op == Op.JALR:
+            return head + [i_type(off, r, 0, rd, 0x67)]
+        cj = ((0b1000 if op == Op.C_JR else 0b1001) << 12) | (r << 7) | 0b10
+        return head + [cj | (0x0001 << 16)]
+    return 12, k, enc
+
+
+def plan(action, isa=False):
     """Return (size, k, enc) for one action; enc(pc, target_pc) -> int."""
     op, rd, rs1, rs2, b = (int(x) for x in action)
     op = Op(op)
+    if isa and op in (Op.JALR, Op.C_JR, Op.C_JALR):
+        return _isa_indirect(op, rd, rs1, rs2, b)
 
     if op in _R:
         f7, f3 = _R[op]
@@ -401,14 +425,14 @@ def plan(action):
 _FWD_LIMIT = {**{o: 0xFFE for o in _BR}, Op.C_BEQZ: 0xFE, Op.C_BNEZ: 0xFE, Op.C_J: 0x7FE, Op.C_JAL: 0x7FE}
 
 
-def emit(actions, base_pc):
+def emit(actions, base_pc, isa=False):
     """Two-pass emission into a halfword stream.
 
     Returns (halfwords, end_offset_bytes). Branch-type ops jump k actions
     forward; targets past the last action resolve to the end of the program
     (the harness places the epilogue there).
     """
-    plans = [plan(a) for a in actions]
+    plans = [plan(a, isa) for a in actions]
     offs = []
     o = 0
     for size, _, _ in plans:
@@ -438,12 +462,35 @@ def emit(actions, base_pc):
     return hws, end
 
 
-def boundaries(actions, base_pc):
+# ---------------------------------------------------------------- ISA-level mode
+# What an ISS-referenced fuzzer could also check: no asynchronous events and no
+# timing-dependent CSR values. Same action space, so any policy can be evaluated.
+TIMING_CSRS = {0xB00, 0xB02, 0xB03, 0xB0C, 0xB80, 0xB82, 0xB83, 0xC00}   # cycle/instret/hpm counters
+ASYNC_OPS = {Op.IRQ, Op.DEBUG_REQ, Op.WFI}                                 # need an external event / timing
+_SAFE_CSR_IDX = CSRS.index(0x340)                                          # mscratch
+
+
+def isa_filter(actions):
+    """Map an action list to its ISA-level variant: async ops -> NOP (addi x0,x0,0),
+    CSR accesses to timing counters -> mscratch. Keeps the program layout stable."""
+    out = []
+    for a in actions:
+        op, rd, rs1, rs2, b = (int(x) for x in a)
+        if Op(op) in ASYNC_OPS:
+            out.append((int(Op.ADDI), 0, 0, 0, 0))
+            continue
+        if Op(op) in _CSR and CSRS[rs2 & 31] in TIMING_CSRS:
+            rs2 = _SAFE_CSR_IDX
+        out.append((op, rd, rs1, rs2, b))
+    return out
+
+
+def boundaries(actions, base_pc, isa=False):
     """Start address of every action (for resume-point selection)."""
     out, o = [], 0
     for a in actions:
         out.append(base_pc + o)
-        o += plan(a)[0]
+        o += plan(a, isa)[0]
     return out, base_pc + o
 
 
