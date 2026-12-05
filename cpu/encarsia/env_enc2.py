@@ -35,21 +35,41 @@ _MOD_RE = re.compile(r"\x01page\x02v_toggle/([^\x01]+)")
 
 
 def _cocotb_cfg(flag):
+    # use the cocotb-config next to this interpreter, so it works without an activated venv
+    import sys
+    exe = Path(sys.executable).parent / "cocotb-config"
     try:
-        return subprocess.run(["cocotb-config", flag], capture_output=True, text=True).stdout.strip()
+        return subprocess.run([str(exe) if exe.exists() else "cocotb-config", flag],
+                              capture_output=True, text=True).stdout.strip()
     except OSError:
         return ""
+
+
+def _libpython():
+    lp = _cocotb_cfg("--libpython")
+    if lp and Path(lp).is_file():
+        return lp
+    try:
+        import find_libpython
+        lp = find_libpython.find_libpython()
+        if lp:
+            return lp
+    except ImportError:
+        pass
+    raise SystemExit("cannot locate libpython (cocotb-config/find_libpython failed)")
 
 
 def _cocotb_env():
     """Env for running a prebuilt Vtop directly (cocotb 1.9 and 2.x)."""
     import cocotb
     libs = _cocotb_cfg("--lib-dir") or str(Path(cocotb.__file__).parent / "libs")
-    py = Path(os.environ.get("VIRTUAL_ENV", "")) / "bin" / "python3"
+    import sys
+    venv = {"VIRTUAL_ENV": sys.prefix} if sys.prefix != sys.base_prefix else {}
     return {
+        **venv,   # cocotb's embedded interpreter only uses the venv if this is set
         "LD_LIBRARY_PATH": f"{libs}:" + os.environ.get("LD_LIBRARY_PATH", ""),
-        "LIBPYTHON_LOC": _cocotb_cfg("--libpython") or sysconfig.get_config_var("LIBDIR"),
-        "PYGPI_PYTHON_BIN": str(py) if py.exists() else "python3",
+        "LIBPYTHON_LOC": _libpython(),
+        "PYGPI_PYTHON_BIN": sys.executable,
         # cocotb 1.x names + cocotb 2.x names
         "MODULE": "test_encarsia_v2", "TOPLEVEL": "encarsia_tb",
         "COCOTB_TEST_MODULES": "test_encarsia_v2", "COCOTB_TOPLEVEL": "encarsia_tb",
