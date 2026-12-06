@@ -158,7 +158,35 @@ def classify_isa(gt, bst, bt):
     return "SURVIVE" if len(gd) == len(bd) else "KILLED"
 
 
+def cascade_sig_len():
+    """#stores in the ISA-mode epilogue: x1..x31 + the non-timing CSRs."""
+    import harness_v2 as H
+    return 31 + sum(1 for c in H.EPILOGUE_CSRS if c not in C.TIMING_CSRS)
+
+
+def classify_cascade(gt, bst, bt, m=None):
+    """Encarsia/Cascade oracle (USENIX Sec'25, Sec. 7.2): a bug is detected iff the
+    program does not terminate, or its final architectural register signature differs
+    from the reference. Inputs on which the reference itself does not terminate are
+    discarded (their false-positive filter) -> verdict SKIP. Golden RTL stands in for
+    Spike: after that filter both give the same reference on every kept input."""
+    if not gt.get("end_reached"):
+        return "SKIP"
+    if bst != "ok" or not bt.get("end_reached"):
+        return "HANG"
+    m = m or cascade_sig_len()
+    gd = [e[1:] for e in gt["data_trace"][-m:]]
+    bd = [e[1:] for e in bt["data_trace"][-m:]]
+    return "SURVIVE" if gd == bd else "KILLED"
+
+
 DETECT = ("KILLED", "HANG")
+
+
+def timed(runner, *args):
+    t0 = time.time()
+    r = runner.run_trace(*args)
+    return r, time.time() - t0
 
 
 def main():
@@ -173,6 +201,11 @@ def main():
     ap.add_argument("--no-jitter", action="store_true", help="disable per-stimulus bus timing jitter")
     ap.add_argument("--isa", action="store_true",
                     help="ISA-level oracle (ISS-comparable): ISA_MODE=1 harness, data stream only")
+    ap.add_argument("--oracle", choices=["full", "isa", "cascade"], default=None,
+                    help="full: golden-RTL bus traces; isa: data stream; cascade: Encarsia paper "
+                         "(termination + final register signature, ISA_MODE harness). --isa == --oracle isa")
+    ap.add_argument("--core-h-per-bug", type=float, default=24.0,
+                    help="per-bug budget in core-hours (paper: 24 h on 1 core); bug retired as survivor beyond it")
     ap.add_argument("--control", action="store_true", help="also run a golden copy as a pseudo-bug (must SURVIVE)")
     ap.add_argument("--bugs", default="", help="comma list of bug ids to restrict to (e.g. 254,293)")
     a = ap.parse_args()
@@ -191,10 +224,13 @@ def main():
     if not built.get("golden"):
         raise SystemExit("golden build failed")
     bugs = [v[0] for v in vs if v[0] != "golden" and built.get(v[0])]
+    a.oracle = a.oracle or ("isa" if a.isa else "full")
+    a.isa = a.oracle in ("isa", "cascade")
     if a.isa:
         a.no_jitter = True
     base_env = {"ISA_MODE": "1"} if a.isa else {}
-    judge = classify_isa if a.isa else classify
+    judge = {"full": classify, "isa": classify_isa, "cascade": classify_cascade}[a.oracle]
+    core_s = collections.Counter()          # per-bug cost: reference run + bug run (core-seconds)
 
     a.out.mkdir(parents=True, exist_ok=True)
     log_path, sum_path = a.out / "log.jsonl", a.out / "summary.json"
@@ -203,6 +239,8 @@ def main():
         for ln in log_path.read_text().splitlines():
             r = json.loads(ln)
             done.add(r["k"])
+            for b, s in r.get("core_s", {}).items():
+                core_s[b] += s
             for b, verdict in r["verdicts"].items():
                 if verdict in DETECT:
                     first_kill.setdefault(b, {"k": r["k"], "verdict": verdict})
@@ -217,7 +255,7 @@ def main():
         pool["golden_copy"] = Runner(vtop_of("golden"), a.out / "wd" / "golden_copy")
         bugs = bugs + ["golden_copy"]
     print(f"=== budget campaign: source={a.source} n={a.n} steps={a.steps} bugs={len(bugs)} "
-          f"jitter={not a.no_jitter} isa={a.isa} jobs={a.jobs}", flush=True)
+          f"jitter={not a.no_jitter} oracle={a.oracle} jobs={a.jobs}", flush=True)
     g_end = 0
     t_start = time.time()
     fails = 0
@@ -240,22 +278,27 @@ def main():
             fails = 0 if st == "ok" else fails + 1
             if fails >= 3:
                 raise SystemExit(f"golden failed {fails}x in a row ({st}); sim.log tail:\n{tail(golden.wd / 'sim.log')}")
-            rec = {"k": k, "golden": st, "verdicts": {}}
+            rec = {"k": k, "golden": st, "verdicts": {}, "core_s": {}}
             if st == "ok":
                 for p, c in (pts or {}).items():
                     cum_pts[p] = max(cum_pts.get(p, 0), c)
                 g_time = time.time() - t0
                 tmo = max(120.0, 30 * g_time) if a.isa else max(60.0, 10 * g_time)
                 g_end += bool(gt.get("end_reached"))
-                alive = [b for b in bugs if b not in first_kill]
-                futs = {ex.submit(pool[b].run_trace, acts, tmo, env): b for b in alive}
+                alive = [b for b in bugs if b not in first_kill and core_s[b] < a.core_h_per_bug * 3600]
+                if a.oracle == "cascade" and not gt.get("end_reached"):
+                    alive = []                       # reference did not terminate: input discarded
+                    rec["discarded"] = True
+                futs = {ex.submit(timed, pool[b], acts, tmo, env): b for b in alive}
                 for f in cf.as_completed(futs):
                     b = futs[f]
-                    bst, bt, _ = f.result()
+                    (bst, bt, _), b_time = f.result()
+                    rec["core_s"][b] = round(g_time + b_time, 2)
+                    core_s[b] += g_time + b_time
                     verdict = judge(gt, bst, bt)
                     rec["verdicts"][b] = verdict
                     if verdict in DETECT:
-                        first_kill[b] = {"k": k, "verdict": verdict}
+                        first_kill[b] = {"k": k, "verdict": verdict, "core_h": round(core_s[b] / 3600, 3)}
                     elif verdict == "TIMING":
                         timing_only.setdefault(b, k)
                 rec["golden_stats"] = {x: gt.get(x) for x in ("cycles", "end_reached", "watchdog_fires", "progress_pct")}
@@ -271,7 +314,9 @@ def main():
                           "cum_line": cs.get("line", {}).get("pct"), "cum_toggle": cs.get("toggle", {}).get("pct")})
             sum_path.write_text(json.dumps({
                 "source": a.source, "policy": str(a.policy) if a.policy else None, "n": a.n, "steps": a.steps,
-                "jitter": not a.no_jitter, "isa": a.isa, "golden_end_rate": round(g_end / max(1, len(curve)), 3),
+                "jitter": not a.no_jitter, "isa": a.isa, "oracle": a.oracle,
+                "core_h_per_bug": {b: round(core_s[b] / 3600, 3) for b in bugs},
+                "golden_end_rate": round(g_end / max(1, len(curve)), 3),
                 "n_bugs": len(bugs), "detected": len(first_kill),
                 "first_kill": first_kill, "timing_only_first": timing_only, "survivors": sorted(b for b in bugs if b not in first_kill),
                 "curve": curve}, indent=1))
@@ -281,7 +326,9 @@ def main():
 
     print(f"\nDetected {len(first_kill)}/{len(bugs)}:")
     for b in sorted(first_kill, key=lambda x: (not x.startswith("driver_"), int(x.split("_")[1]) if x.startswith("driver_") else 0)):
-        print(f"  {b:<12} {first_kill[b]['verdict']:<7} at stimulus #{first_kill[b]['k'] + 1}")
+        ch = first_kill[b].get("core_h")
+        print(f"  {b:<12} {first_kill[b]['verdict']:<7} at stimulus #{first_kill[b]['k'] + 1}"
+              + (f"  ({ch:.2f} core-h)" if ch is not None else ""))
     surv = [b for b in bugs if b not in first_kill]
     print(f"survivors: {' '.join(b.replace('driver_', '') for b in surv)}")
     t = [b.replace('driver_', '') for b in surv if b in timing_only]
