@@ -84,7 +84,8 @@ class Runner:
         self.vtop = Path(vtop).resolve()
         if not self.vtop.exists():
             raise SystemExit(f"Vtop not found: {self.vtop} (run run_campaign_v2.sh once to build golden)")
-        self.wd = Path(workdir or tempfile.mkdtemp(prefix="enc2_rl_"))
+        # absolute: Vtop runs with cwd=wd, so relative PROGRAM_JSON/TRACE_OUT paths would break
+        self.wd = Path(workdir or tempfile.mkdtemp(prefix="enc2_rl_")).resolve()
         self.wd.mkdir(parents=True, exist_ok=True)
         self.env = os.environ.copy()
         self.env.update(_cocotb_env())
