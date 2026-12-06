@@ -169,7 +169,8 @@ def classify_cascade(gt, bst, bt, m=None):
     program does not terminate, or its final architectural register signature differs
     from the reference. Inputs on which the reference itself does not terminate are
     discarded (their false-positive filter) -> verdict SKIP. Golden RTL stands in for
-    Spike: after that filter both give the same reference on every kept input."""
+    Spike: after that filter both give the same reference on every kept input
+    (checked directly with spike_check.py). With FLAT_MEM the signature is x1..x31 (m=31)."""
     if not gt.get("end_reached"):
         return "SKIP"
     if bst != "ok" or not bt.get("end_reached"):
@@ -178,6 +179,17 @@ def classify_cascade(gt, bst, bt, m=None):
     gd = [e[1:] for e in gt["data_trace"][-m:]]
     bd = [e[1:] for e in bt["data_trace"][-m:]]
     return "SURVIVE" if gd == bd else "KILLED"
+
+
+def classify_flat(gt, bst, bt):
+    """Cascade oracle on the FLAT_MEM (Spike-reproducible) harness: termination +
+    x1..x31 signature, extracted by address (harness_v2.flat_signature)."""
+    import harness_v2 as H
+    if not gt.get("end_reached"):
+        return "SKIP"
+    if bst != "ok" or not bt.get("end_reached"):
+        return "HANG"
+    return "SURVIVE" if H.flat_signature(gt) == H.flat_signature(bt) else "KILLED"
 
 
 DETECT = ("KILLED", "HANG")
@@ -206,11 +218,16 @@ def main():
                          "(termination + final register signature, ISA_MODE harness). --isa == --oracle isa")
     ap.add_argument("--core-h-per-bug", type=float, default=24.0,
                     help="per-bug budget in core-hours (paper: 24 h on 1 core); bug retired as survivor beyond it")
+    ap.add_argument("--spike", action="store_true",
+                    help="with --oracle cascade: run every input on Spike too and discard those where "
+                         "golden != Spike (paper's reference + false-positive filter); needs spike_check.py setup")
     ap.add_argument("--control", action="store_true", help="also run a golden copy as a pseudo-bug (must SURVIVE)")
     ap.add_argument("--bugs", default="", help="comma list of bug ids to restrict to (e.g. 254,293)")
     a = ap.parse_args()
     if a.source == "policy" and not a.policy:
         ap.error("--policy required with --source policy")
+    if a.spike and a.oracle != "cascade":
+        ap.error("--spike requires --oracle cascade")
 
     vs = variants()
     if a.bugs:
@@ -229,7 +246,11 @@ def main():
     if a.isa:
         a.no_jitter = True
     base_env = {"ISA_MODE": "1"} if a.isa else {}
-    judge = {"full": classify, "isa": classify_isa, "cascade": classify_cascade}[a.oracle]
+    if a.oracle == "cascade":
+        # Spike-reproducible memory map; signature = x1..x31 (Cascade's register dump)
+        base_env["FLAT_MEM"] = "1"
+    judge = {"full": classify, "isa": classify_isa,
+             "cascade": classify_flat}[a.oracle]
     core_s = collections.Counter()          # per-bug cost: reference run + bug run (core-seconds)
 
     a.out.mkdir(parents=True, exist_ok=True)
@@ -257,6 +278,7 @@ def main():
     print(f"=== budget campaign: source={a.source} n={a.n} steps={a.steps} bugs={len(bugs)} "
           f"jitter={not a.no_jitter} oracle={a.oracle} jobs={a.jobs}", flush=True)
     g_end = 0
+    n_disc = 0
     t_start = time.time()
     fails = 0
     with cf.ThreadPoolExecutor(a.jobs) as ex:
@@ -289,6 +311,21 @@ def main():
                 if a.oracle == "cascade" and not gt.get("end_reached"):
                     alive = []                       # reference did not terminate: input discarded
                     rec["discarded"] = True
+                elif a.spike:
+                    # the paper's reference: Spike. Inputs where the non-injected design
+                    # disagrees with Spike are discarded (their false-positive filter);
+                    # on kept inputs golden's signature == Spike's, so bugs are judged vs Spike
+                    import harness_v2 as H
+                    import spike_check
+                    t_s = time.time()
+                    sst, ssig = spike_check.run_spike(acts, a.out / "wd" / "spike", timeout=max(60.0, 10 * g_time))
+                    rec["spike"] = sst
+                    s_time = time.time() - t_s
+                    if ssig is None or ssig != H.flat_signature(gt):
+                        alive = []
+                        rec["discarded"] = True
+                    g_time += s_time                 # reference cost is charged to every bug
+                n_disc += bool(rec.get("discarded"))
                 futs = {ex.submit(timed, pool[b], acts, tmo, env): b for b in alive}
                 for f in cf.as_completed(futs):
                     b = futs[f]
@@ -307,7 +344,7 @@ def main():
             new = sorted(b for b, v in rec["verdicts"].items() if v in DETECT)
             cs = cov_summary.summarize(cum_pts) if cum_pts else {}
             print(f"[{k + 1:4d}/{a.n}] golden={st:<7} new={','.join(x.replace('driver_', '') for x in new) or '-':<12} "
-                  f"det={len(first_kill):2d}/{len(bugs)}  cum_line={cs.get('line', {}).get('pct', 0):5.1f} "
+                  f"det={len(first_kill):2d}/{len(bugs)} disc={n_disc} cum_line={cs.get('line', {}).get('pct', 0):5.1f} "
                   f"cum_tog={cs.get('toggle', {}).get('pct', 0):5.1f}  {time.time() - t0:5.1f}s "
                   f"(total {(time.time() - t_start) / 60:.1f}m)", flush=True)
             curve.append({"k": k, "detected": len(first_kill),
@@ -317,6 +354,7 @@ def main():
                 "jitter": not a.no_jitter, "isa": a.isa, "oracle": a.oracle,
                 "core_h_per_bug": {b: round(core_s[b] / 3600, 3) for b in bugs},
                 "golden_end_rate": round(g_end / max(1, len(curve)), 3),
+                "spike": a.spike, "discarded": n_disc,
                 "n_bugs": len(bugs), "detected": len(first_kill),
                 "first_kill": first_kill, "timing_only_first": timing_only, "survivors": sorted(b for b in bugs if b not in first_kill),
                 "curve": curve}, indent=1))

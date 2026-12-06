@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 import codec_enc2 as C
-from budget_campaign import RandomGen, classify_cascade, variants, vtop_of
+from budget_campaign import RandomGen, classify_flat, variants, vtop_of
 from env_enc2 import Runner
 
 HERE = Path(__file__).resolve().parent
@@ -38,7 +38,7 @@ def main():
         "nops": [(int(C.Op.ADDI), 0, 0, 0, 0)] * 1024,
         "random1": RandomGen(a.steps)(0),
     }
-    env = {"ISA_MODE": "1"}
+    env = {"ISA_MODE": "1", "FLAT_MEM": "1"}
     for name, acts in progs.items():
         wd = a.out / name
         g = Runner(vtop_of("golden"), wd / "golden")
@@ -62,7 +62,7 @@ def main():
 
         with cf.ThreadPoolExecutor(a.jobs) as ex:
             for b, (bst, bt, _), dt in sorted(ex.map(run, bugs), key=lambda x: int(x[0].split("_")[1])):
-                v = classify_cascade(gt, bst, bt)
+                v = classify_flat(gt, bst, bt)
                 info = (f"status={bst}" if bst != "ok" else
                         f"end={bt.get('end_reached')} cycles={bt.get('cycles')} prog={bt.get('progress_pct')}%")
                 print(f"  {b:<12} {v:<8} {info}  ({dt:.0f}s)", flush=True)

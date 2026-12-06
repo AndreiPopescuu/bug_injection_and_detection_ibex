@@ -198,13 +198,57 @@ def isa_mode() -> bool:
     return os.environ.get("ISA_MODE", "") == "1"
 
 
-def build_epilogue(isa: bool = False):
+def flat_mode() -> bool:
+    """FLAT_MEM=1 (implies ISA_MODE): memory an ISS (Spike) models exactly. Code pages
+    are read-only (store -> access fault), everything else is plain zero-initialised
+    unified RAM (fetch sees stores), the bus-error/MMIO window and the Spike boot-ROM /
+    CLINT windows fault. No PC/address aliasing. Signature = x1..x31 only (Cascade)."""
+    return os.environ.get("FLAT_MEM", "") == "1"
+
+
+PAGE = 0x1000
+TOHOST = 0x5A5A0000                     # Spike HTIF mailbox (RAM, used only by the Spike image)
+SPIKE_HOLES = ((0x00001000, 0x00002000),   # Spike boot ROM
+               (0x02000000, 0x03000000))   # Spike CLINT
+
+
+PREBOOT = BOOT & ~(PAGE - 1)            # 0x100000: free ROM words before the prologue
+
+
+def build_preboot():
+    """Flat mode, executed only by Spike (RTL resets straight to BOOT), but present in
+    both images so data reads of these words agree. The Encarsia Ibex has PMPEnable=0
+    (U-mode may access everything); Spike has PMP and denies U-mode without an entry,
+    so one NAPOT RWX entry over the whole space reproduces 'no PMP'. Clobbers x5 only,
+    which the prologue re-initialises."""
+    return [addi(5, 0, -1), csrrw(0, 0x3B0, 5),        # pmpaddr0 = all ones
+            addi(5, 0, 0x1F), csrrw(0, 0x3A0, 5),      # pmpcfg0 = NAPOT | RWX
+            jal(0, BOOT - (PREBOOT + 16))]
+
+
+def build_epilogue(isa: bool = False, flat: bool = False):
     e = [sw(r, 4 * r, 0) for r in range(1, 32)]
+    if flat:
+        # tohost := 1 stops Spike (HTIF); on RTL it is a harmless RAM store
+        return e + [lui(1, TOHOST >> 12), addi(2, 0, 1), sw(2, 0, 1), jal(0, 0)]
     csrs = [c for c in EPILOGUE_CSRS if not (isa and c in C.TIMING_CSRS)]
     for k, csr in enumerate(csrs):
         e += [csrrs(1, csr, 0), sw(1, 0x100 + 4 * k, 0)]
     e.append(jal(0, 0))                    # j .   (end marker)
     return e
+
+
+def flat_signature(trace):
+    """x1..x31 as dumped by the flat epilogue: final value stored at 4*r (r=1..31).
+    None if the program did not reach the end."""
+    if not trace or not trace.get("end_reached"):
+        return None
+    sig = {}
+    for e in trace["data_trace"]:
+        a, we, be, wd = e[1], e[2], e[3], e[4]
+        if we and be == 0xF and 4 <= a < 128 and a % 4 == 0:
+            sig[a] = wd
+    return [sig.get(4 * r) for r in range(1, 32)]
 
 
 class Image:
@@ -214,7 +258,9 @@ class Image:
     WILD_WINDOW = 0x1000
 
     def __init__(self, agent_words: list[int], bounds: list[int] | None = None, isa: bool | None = None):
-        self.isa = isa_mode() if isa is None else isa
+        self.flat = flat_mode()
+        self.isa = True if self.flat else (isa_mode() if isa is None else isa)
+        self.dmem: dict[int, int] | None = None     # flat mode: unified RAM, set by run_image
         # prologue length depends only on constants -> compute with a guess, then fix
         guess = BOOT + 4 * 80
         pro = build_prologue(guess)
@@ -227,12 +273,19 @@ class Image:
         for k, w in enumerate(agent_words):
             self.mem[self.agent_base + 4 * k] = w
         self.end_base = self.agent_base + 4 * len(agent_words)
-        epi = build_epilogue(self.isa)
+        epi = build_epilogue(self.isa, self.flat)
         for k, w in enumerate(epi):
             self.mem[self.end_base + 4 * k] = w
         self.end_loop = self.end_base + 4 * (len(epi) - 1)
         self.mem.update(build_trap_handler())
         self.mem.update(build_debug_rom())
+        if self.flat:
+            for k, w in enumerate(build_preboot()):
+                self.mem[PREBOOT + 4 * k] = w
+        # read-only code pages (flat mode)
+        lo = BOOT & ~(PAGE - 1)
+        hi = (self.end_loop + 4 + PAGE - 1) & ~(PAGE - 1)
+        self.rom = [(lo, hi), (TRAP_BASE, TRAP_BASE + PAGE), (DM_HALT & ~(PAGE - 1), (DM_HALT & ~(PAGE - 1)) + PAGE)]
         self.n_words = len(pro) + len(agent_words) + len(epi)
         # word-aligned instruction starts usable as resume points
         if bounds is None:
@@ -287,6 +340,14 @@ class Image:
             m = self.end_loop
         return m
 
+    def kind(self, a: int) -> str:
+        """Flat-mode region of a word address: 'rom' | 'ram' | 'err'."""
+        if any(lo <= a < hi for lo, hi in self.rom):
+            return "rom"
+        if ERR_LO <= a < MMIO_HI or any(lo <= a < hi for lo, hi in SPIKE_HOLES):
+            return "err"
+        return "ram"
+
     def canon(self, addr: int) -> int:
         """Address of the image word served for `addr` (no state change)."""
         a = addr & 0xFFFFFFFC
@@ -298,6 +359,14 @@ class Image:
     def fetch(self, addr: int):
         """(word, err, canonical_addr) for an instruction fetch."""
         a = addr & 0xFFFFFFFC
+        if self.flat:
+            k = self.kind(a)
+            self._note(a)
+            if k == "rom":
+                return self.mem.get(a, 0), False, a
+            if k == "ram":
+                return self.dmem.get(a, 0), False, a
+            return 0, True, a
         if a in self.mem:
             self._note(a)
             return self.mem[a], False, a
@@ -320,7 +389,7 @@ def image_from_actions(actions) -> Image:
     # agent base only depends on the prologue length, which is constant
     probe = Image([])
     if probe.isa:
-        actions = C.isa_filter(actions)
+        actions = C.isa_filter(actions, spike=probe.flat)
     hws, _ = C.emit(actions, probe.agent_base, probe.isa)
     bounds, _ = C.boundaries(actions, probe.agent_base, probe.isa)
     return Image(C.halfwords_to_words(hws), bounds)
@@ -415,6 +484,21 @@ class ObiAgent:
         wd = int(self.wdata.value) if we else 0
         self.trace.append([cyc, a, we, be, wd])
         wa = a & 0xFFFFFFFC
+        if self.image.flat:
+            k = self.image.kind(wa)
+            if k == "err" or (k == "rom" and we):
+                return 0, True
+            if k == "rom":
+                return self.image.mem.get(wa, 0), False
+            if we:
+                old = self.dmem.get(wa, 0)
+                for i in range(4):
+                    if (be >> i) & 1:
+                        m = 0xFF << (8 * i)
+                        old = (old & ~m) | (wd & m)
+                self.dmem[wa] = old
+                return 0, False
+            return self.dmem.get(wa, 0), False
         if ERR_LO <= wa < ERR_HI:
             return 0, True
         if MMIO_LO <= wa < MMIO_HI:
@@ -478,6 +562,7 @@ async def run_image(dut, image: Image, max_cycles: int, wfi_wake: int = 16, end_
     rng_d = random.Random(int(seed) * 2 + 2) if seed not in ("", "off") else None
     stim = Stimulus(dut)
     dmem: dict[int, int] = {}
+    image.dmem = dmem                 # flat mode: fetches see the same RAM as data
     imem = ObiAgent(dut, "instr", image, None, None if isa else stim, rng_i)
     dbus = ObiAgent(dut, "data", image, dmem, None if isa else stim, rng_d)
     if isa:                       # no timing-triggered events in ISA mode

@@ -470,16 +470,25 @@ ASYNC_OPS = {Op.IRQ, Op.DEBUG_REQ, Op.WFI}                                 # nee
 _SAFE_CSR_IDX = CSRS.index(0x340)                                          # mscratch
 
 
-def isa_filter(actions):
+# CSRs whose behaviour the RISC-V spec fixes, so Spike and the Encarsia Ibex agree
+# (FLAT_MEM / Spike-judged mode). Everything else is implementation-defined (misa is
+# writable in Spike but fixed in Ibex, mcause is WLRL, mhpmevent/mcountinhibit/trigger/
+# cpuctrl/secureseed are Ibex-specific) and is remapped to mscratch.
+SPIKE_CSRS = {0x300, 0x304, 0x305, 0x340, 0x341, 0x343, 0x344, 0x7B0, 0x7B1, 0x7B2, 0xF14}
+
+
+def isa_filter(actions, spike=False):
     """Map an action list to its ISA-level variant: async ops -> NOP (addi x0,x0,0),
-    CSR accesses to timing counters -> mscratch. Keeps the program layout stable."""
+    CSR accesses to timing counters -> mscratch (spike=True: every CSR outside
+    SPIKE_CSRS -> mscratch). Keeps the program layout stable."""
     out = []
     for a in actions:
         op, rd, rs1, rs2, b = (int(x) for x in a)
         if Op(op) in ASYNC_OPS:
             out.append((int(Op.ADDI), 0, 0, 0, 0))
             continue
-        if Op(op) in _CSR and CSRS[rs2 & 31] in TIMING_CSRS:
+        if Op(op) in _CSR and (CSRS[rs2 & 31] in TIMING_CSRS or
+                               (spike and CSRS[rs2 & 31] not in SPIKE_CSRS)):
             rs2 = _SAFE_CSR_IDX
         out.append((op, rd, rs1, rs2, b))
     return out
