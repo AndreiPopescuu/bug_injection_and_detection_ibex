@@ -50,11 +50,10 @@ def main():
             continue
         gs = {k: gt.get(k) for k in ("cycles", "end_reached", "progress_pct")}
         print(f"\n=== program '{name}' ({len(acts)} actions)  golden: {gs}")
-        big = dict(env)
-        if name == "random1":   # 10x the default cycle cap: separates 'slow' from 'stuck'
-            # default cap is 60 * image_words + 3000; an action is at most 3 words
-            big["MAX_CYCLES"] = str(10 * (60 * 3 * len(acts) + 3000))
-        tmo = max(300.0, 60 * g_time)
+        # stop on a cycle cap of 20x golden's cycles (not on wall-clock), so every bug
+        # returns a trace and we can see how far it got: 'stuck' vs 'slow'
+        big = dict(env, MAX_CYCLES=str(20 * gt["cycles"] + 2000))
+        tmo = 3600.0
 
         def run(b):
             r = Runner(vtop_of(b), wd / b)
