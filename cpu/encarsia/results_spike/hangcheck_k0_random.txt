@@ -1,0 +1,12 @@
+=== k=0 spike=ok golden: cycles=7075 end=True golden==spike=True
+  driver_39    cycles= 143500 (20.3x) end=False progress=23.7%  no end within 20x golden cycles -> real HANG  | last PCs: 0x2000a0x9, 0x2000b8x9, 0x2000bcx9
+  driver_293   cycles= 143500 (20.3x) end=False progress=0.2%  no end within 20x golden cycles -> real HANG  | last PCs: 0x2000d8x40, 0x1000e4x40, 0x1000e8x40
+  driver_526   cycles= 143500 (20.3x) end=False progress=4.1%  no end within 20x golden cycles -> real HANG  | last PCs: 0x200000x5, 0x200004x5, 0x200080x5
+  driver_779   cycles= 143500 (20.3x) end=False progress=0.2%  no end within 20x golden cycles -> real HANG  | last PCs: 0x2000d4x18, 0x2000d8x18, 0x100154x18
+  driver_820   cycles= 143500 (20.3x) end=False progress=11.0%  no end within 20x golden cycles -> real HANG  | last PCs: 0x2000b8x26, 0x200090x14, 0x200094x14
+  driver_858   cycles= 143500 (20.3x) end=False progress=4.0%  no end within 20x golden cycles -> real HANG  | last PCs: 0x200000x3, 0x200004x3, 0x200080x3
+  driver_963   cycles= 143500 (20.3x) end=False progress=0.1%  no end within 20x golden cycles -> real HANG  | last PCs: 0x8x134, 0x0x133, 0x4x133
+  driver_974   cycles= 143500 (20.3x) end=False progress=0.1%  no end within 20x golden cycles -> real HANG  | last PCs: 0x8x134, 0x0x133, 0x4x133
+  driver_1198  cycles= 143500 (20.3x) end=False progress=0.1%  no end within 20x golden cycles -> real HANG  | last PCs: 0x2000b8x28, 0x2000a4x14, 0x2000a8x14
+
+[exited with code 0]

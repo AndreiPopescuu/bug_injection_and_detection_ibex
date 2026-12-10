@@ -1,0 +1,127 @@
+{
+ "source": "random",
+ "policy": null,
+ "n": 4,
+ "steps": 4096,
+ "jitter": false,
+ "isa": true,
+ "oracle": "cascade",
+ "core_h_per_bug": {
+  "driver_39": 0.069,
+  "driver_254": 0.025,
+  "driver_293": 0.069,
+  "driver_394": 0.016,
+  "driver_526": 0.069,
+  "driver_565": 0.025,
+  "driver_619": 0.025,
+  "driver_743": 0.01,
+  "driver_779": 0.069,
+  "driver_820": 0.069,
+  "driver_858": 0.069,
+  "driver_945": 0.01,
+  "driver_963": 0.069,
+  "driver_974": 0.069,
+  "driver_1198": 0.069,
+  "golden_copy": 0.026
+ },
+ "golden_end_rate": 1.0,
+ "spike": true,
+ "discarded": 0,
+ "n_bugs": 16,
+ "detected": 12,
+ "first_kill": {
+  "driver_743": {
+   "k": 0,
+   "verdict": "KILLED",
+   "core_h": 0.01
+  },
+  "driver_945": {
+   "k": 0,
+   "verdict": "KILLED",
+   "core_h": 0.01
+  },
+  "driver_39": {
+   "k": 0,
+   "verdict": "HANG",
+   "core_h": 0.069
+  },
+  "driver_293": {
+   "k": 0,
+   "verdict": "HANG",
+   "core_h": 0.069
+  },
+  "driver_526": {
+   "k": 0,
+   "verdict": "HANG",
+   "core_h": 0.069
+  },
+  "driver_779": {
+   "k": 0,
+   "verdict": "HANG",
+   "core_h": 0.069
+  },
+  "driver_820": {
+   "k": 0,
+   "verdict": "HANG",
+   "core_h": 0.069
+  },
+  "driver_858": {
+   "k": 0,
+   "verdict": "HANG",
+   "core_h": 0.069
+  },
+  "driver_963": {
+   "k": 0,
+   "verdict": "HANG",
+   "core_h": 0.069
+  },
+  "driver_974": {
+   "k": 0,
+   "verdict": "HANG",
+   "core_h": 0.069
+  },
+  "driver_1198": {
+   "k": 0,
+   "verdict": "HANG",
+   "core_h": 0.069
+  },
+  "driver_394": {
+   "k": 1,
+   "verdict": "KILLED",
+   "core_h": 0.016
+  }
+ },
+ "timing_only_first": {},
+ "survivors": [
+  "driver_254",
+  "driver_565",
+  "driver_619",
+  "golden_copy"
+ ],
+ "curve": [
+  {
+   "k": 0,
+   "detected": 11,
+   "cum_line": 59.11,
+   "cum_toggle": 53.74
+  },
+  {
+   "k": 1,
+   "detected": 12,
+   "cum_line": 60.3,
+   "cum_toggle": 53.77
+  },
+  {
+   "k": 2,
+   "detected": 12,
+   "cum_line": 60.3,
+   "cum_toggle": 53.77
+  },
+  {
+   "k": 3,
+   "detected": 12,
+   "cum_line": 60.3,
+   "cum_toggle": 53.77
+  }
+ ]
+}
